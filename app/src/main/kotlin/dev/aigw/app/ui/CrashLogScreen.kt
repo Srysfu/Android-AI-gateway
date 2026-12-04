@@ -1,5 +1,6 @@
 package dev.aigw.app.ui
 
+import android.content.ActivityNotFoundException
 import android.widget.Toast
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
@@ -30,6 +31,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import dev.aigw.app.R
 import dev.aigw.app.data.CrashReporter
+import dev.aigw.app.data.saveToDownloads
 import java.io.File
 import java.text.SimpleDateFormat
 import java.util.Date
@@ -70,7 +72,18 @@ fun CrashLogScreen(onBack: () -> Unit) {
 
     fun export(fileName: String, content: String) {
         pendingExport = content
-        exportLauncher.launch(fileName)
+        try {
+            exportLauncher.launch(fileName)
+        } catch (e: ActivityNotFoundException) {
+            // 没有文件选择器（精简固件常见），退回公共下载目录
+            pendingExport = null
+            val path = context.saveToDownloads(fileName, "text/plain", content)
+            Toast.makeText(
+                context,
+                if (path != null) "已保存到 $path" else "导出失败",
+                Toast.LENGTH_LONG,
+            ).show()
+        }
     }
 
     PageScaffold(

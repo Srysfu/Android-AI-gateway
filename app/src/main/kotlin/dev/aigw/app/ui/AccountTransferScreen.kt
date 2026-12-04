@@ -1,5 +1,6 @@
 package dev.aigw.app.ui
 
+import android.content.ActivityNotFoundException
 import androidx.activity.compose.rememberLauncherForActivityResult
 import androidx.activity.result.contract.ActivityResultContracts
 import androidx.compose.animation.animateContentSize
@@ -31,6 +32,7 @@ import androidx.compose.ui.platform.LocalContext
 import androidx.compose.ui.text.AnnotatedString
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import dev.aigw.app.data.saveToDownloads
 import dev.aigw.core.pool.AccountImportResult
 import dev.aigw.core.provider.ProviderAccount
 import kotlinx.coroutines.Dispatchers
@@ -182,7 +184,19 @@ fun AccountTransferScreen(
                         viewModel.notice("没有选中任何账号")
                         return@OutlineActionButton
                     }
-                    saveLauncher.launch("ai-gateway-accounts.json")
+                    try {
+                        saveLauncher.launch("ai-gateway-accounts.json")
+                    } catch (e: ActivityNotFoundException) {
+                        // 没有文件选择器（精简固件常见），退回公共下载目录
+                        scope.launch {
+                            val json = withContext(Dispatchers.IO) { currentExportJson() }
+                            val path = withContext(Dispatchers.IO) {
+                                context.saveToDownloads("ai-gateway-accounts.json", "application/json", json)
+                            }
+                            exportJson = json
+                            viewModel.notice(if (path != null) "已保存到 $path" else "导出失败")
+                        }
+                    }
                 },
             )
             if (exportJson.isNotEmpty()) {
@@ -242,7 +256,13 @@ fun AccountTransferScreen(
             }
             OutlineActionButton(
                 text = "从文件选择 .json",
-                onClick = { openLauncher.launch(arrayOf("application/json", "text/plain", "*/*")) },
+                onClick = {
+                    try {
+                        openLauncher.launch(arrayOf("application/json", "text/plain", "*/*"))
+                    } catch (e: ActivityNotFoundException) {
+                        viewModel.notice("此设备没有文件选择器，请把 JSON 粘贴到下面的输入框")
+                    }
+                },
             )
 
             // 粘贴即识别：不再要求先点一下「解析」。防抖 250ms，输入过程中不涋解析错误。
