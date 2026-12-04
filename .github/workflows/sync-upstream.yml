@@ -1,0 +1,151 @@
+name: Sync Upstream & Build
+
+# 定时把上游最新提交 rebase 到我们的改动之下，并构建出 APK。
+#
+# 结构：整条分支 = 上游历史 + 我们的提交（含本工作流）。每天 rebase 一次到
+# upstream/main，因此推送是重写历史，必须 force。这是个人 fork，不存在协作方
+# 被影响的问题。
+#
+# 注意：GitHub 的 schedule 只在仓库的默认分支上触发，因此请把这个分支设为
+# fork 的默认分支，否则定时任务永远不会跑（手动 workflow_dispatch 不受此限）。
+#
+# 有冲突时不会静默改写历史：rebase 失败即中止，并在仓库里开一条 Issue 提醒人工介入。
+on:
+  schedule:
+    # 每天 18:20 UTC（北京时间次日 02:20），避开上游的发版时段
+    - cron: '20 18 * * *'
+  workflow_dispatch:
+    inputs:
+      skip_build:
+        description: '只同步不构建'
+        type: boolean
+        default: false
+
+permissions:
+  contents: write
+
+jobs:
+  sync:
+    runs-on: ubuntu-latest
+    outputs:
+      changed: ${{ steps.rebase.outputs.changed }}
+      conflicted: ${{ steps.rebase.outputs.conflicted }}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          # rebase 需要完整历史，浅克隆会让 git 无法找到共同祖先
+          fetch-depth: 0
+          ref: ${{ github.ref_name }}
+
+      - name: 记录上游远端
+        run: |
+          git remote add upstream https://github.com/xibai6668/Android-AI-gateway.git 2>/dev/null || true
+          git fetch --prune upstream main
+
+      - name: 配置身份
+        run: |
+          git config user.name "aigw-sync-bot"
+          git config user.email "aigw-sync-bot@users.noreply.github.com"
+
+      - name: 把改动 rebase 到上游最新
+        id: rebase
+        run: |
+          BEHIND=$(git rev-list --count HEAD..upstream/main)
+          echo "上游领先 $BEHIND 个提交"
+          if [ "$BEHIND" -eq 0 ]; then
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "conflicted=false" >> "$GITHUB_OUTPUT"
+            exit 0
+          fi
+          if git rebase upstream/main; then
+            echo "changed=true" >> "$GITHUB_OUTPUT"
+            echo "conflicted=false" >> "$GITHUB_OUTPUT"
+          else
+            git rebase --abort || true
+            echo "changed=false" >> "$GITHUB_OUTPUT"
+            echo "conflicted=true" >> "$GITHUB_OUTPUT"
+          fi
+
+      - name: 推送同步结果
+        if: steps.rebase.outputs.changed == 'true'
+        run: |
+          # rebase 重写了历史，只能 force；带 lease 避免覆盖掉别的并发推送
+          git fetch origin "${{ github.ref_name }}" || true
+          git push --force-with-lease origin HEAD:${{ github.ref_name }}
+
+      - name: 开 Issue 提醒冲突
+        if: steps.rebase.outputs.conflicted == 'true'
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          gh issue create \
+            --title "[自动同步] 上游改动与本地补丁冲突 $(date -u +%Y-%m-%d)" \
+            --body "定时同步无法自动 rebase，需要人工处理。
+
+          处理方式（在本地执行）：
+
+          \`\`\`sh
+          git fetch upstream
+          git rebase upstream/main
+          # 逐个解决冲突后
+          git push --force-with-lease origin HEAD:\$(git rev-parse --abbrev-ref HEAD)
+          \`\`\`
+
+          冲突文件可用 \`git status\` 查看。" \
+            --label bug 2>/dev/null || true
+
+      - name: 冲突即失败
+        if: steps.rebase.outputs.conflicted == 'true'
+        run: exit 1
+
+  build:
+    needs: sync
+    if: needs.sync.outputs.conflicted != 'true' && inputs.skip_build != true
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          fetch-depth: 0
+
+      - uses: actions/setup-java@v6
+        with:
+          distribution: temurin
+          java-version: '17'
+
+      - uses: android-actions/setup-android@v4
+        with:
+          packages: 'platform-tools platforms;android-37.0 build-tools;36.0.0'
+
+      - uses: gradle/actions/setup-gradle@v6
+        with:
+          gradle-version: '9.9.1'
+
+      - name: 还原签名配置
+        env:
+          KEYSTORE_BASE64: ${{ secrets.KEYSTORE_BASE64 }}
+          KEYSTORE_PASSWORD: ${{ secrets.KEYSTORE_PASSWORD }}
+          KEY_ALIAS: ${{ secrets.KEY_ALIAS }}
+          KEY_PASSWORD: ${{ secrets.KEY_PASSWORD }}
+        run: |
+          echo "$KEYSTORE_BASE64" | base64 -d > "$GITHUB_WORKSPACE/release.keystore"
+          cat > keystore.properties <<EOF
+          storeFile=$GITHUB_WORKSPACE/release.keystore
+          storePassword=$KEYSTORE_PASSWORD
+          keyAlias=$KEY_ALIAS
+          keyPassword=$KEY_PASSWORD
+          EOF
+
+      - name: 构建
+        run: gradle :app:assembleRelease --console=plain
+
+      - name: 校验产物
+        run: |
+          APK=app/build/outputs/apk/release/app-release.apk
+          unzip -l "$APK" | grep -q AndroidManifest.xml
+          unzip -l "$APK" | grep -q resources.arsc
+          sha256sum "$APK"
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: app-release
+          path: app/build/outputs/apk/release/app-release.apk
