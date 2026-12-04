@@ -175,10 +175,17 @@ class RequestSanitizer(
             val matcher = pattern.matcher(current)
             if (matcher.find()) {
                 matched.add(word)
-                // 替换时保留原词的大小写，在字符间注入零宽字符
-                current = matcher.replaceAll { matchResult ->
-                    obfuscateWord(matchResult.group())
-                }
+                // Matcher.replaceAll(Function) 是 Java 9 才有的重载，ART 上不存在，
+                // 用 appendReplacement 手工拼装等价结果
+                val sb = StringBuilder()
+                var lastEnd = 0
+                do {
+                    sb.append(current, lastEnd, matcher.start())
+                    sb.append(obfuscateWord(matcher.group()))
+                    lastEnd = matcher.end()
+                } while (matcher.find())
+                sb.append(current, lastEnd, current.length)
+                current = sb.toString()
             }
         }
         return current to matched
